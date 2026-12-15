@@ -1766,8 +1766,12 @@ bool Guild::HandleMemberWithdrawMoney(WorldSession* session, uint32 amount, bool
     if (uint32(_GetMemberRemainingMoney(*member)) < amount)   // Check if we have enough slot/money today
         return false;
 
-    if (!(_GetRankRights(member->GetRankId()) & GR_RIGHT_WITHDRAW_REPAIR) && repair)
-        return false;
+    if (member->GetRankId() != GR_GUILDMASTER)
+    {
+        uint32 const requiredRight = repair ? GR_RIGHT_WITHDRAW_REPAIR : GR_RIGHT_WITHDRAW_GOLD;
+        if (!(_GetRankRights(member->GetRankId()) & requiredRight))
+            return false;
+    }
 
     // Call script after validation and before money transfer.
     sScriptMgr->OnGuildMemberWitdrawMoney(this, player, amount, repair);
@@ -2244,12 +2248,13 @@ void Guild::MassInviteToEvent(WorldSession* session, uint32 minLevel, uint32 max
             return;
         }
 
-        uint32 level = sCharacterCache->GetCharacterLevelByGuid(member.GetGUID());
+        Player* player = member.FindPlayer();
+        uint8 level = player ? player->GetLevel() : sCharacterCache->GetCharacterLevelByGuid(member.GetGUID());
 
         if (member.GetGUID() != session->GetPlayer()->GetGUID() && level >= minLevel && level <= maxLevel && member.IsRankNotLower(minRank))
         {
             data.appendPackGUID(member.GetGUID().GetRawValue());
-            data << uint8(0); // unk
+            data << uint8(level);
             ++count;
         }
     }
