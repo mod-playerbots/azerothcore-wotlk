@@ -3450,11 +3450,6 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
     // pet should have full health
     pet->SetHealth(pet->GetMaxHealth());
 
-    // generate new name for summon pet
-    std::string new_name = sObjectMgr->GeneratePetName(petentry);
-    if (!new_name.empty())
-        pet->SetName(new_name);
-
     // ExecuteLogEffectSummonObject(effectInfo->EffectIndex, pet);
 }
 
@@ -6286,9 +6281,7 @@ void Spell::SummonGuardian(uint32 i, uint32 entry, SummonPropertiesEntry const* 
     if (!caster)
         return;
 
-    if (caster->IsTotem())
-        caster = caster->ToTotem()->GetOwner();
-    else if (caster->IsPet())
+    if (caster->IsPet())
         if (Unit* owner = caster->GetOwner())
             caster = owner;
 
