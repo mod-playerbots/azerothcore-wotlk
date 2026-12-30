@@ -19,11 +19,12 @@
 #include "DatabaseEnv.h"
 #include "Group.h"
 #include "GroupMgr.h"
-#include "LFGMgr.h"
 #include "Language.h"
+#include "LFGMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "MiscPackets.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Pet.h"
@@ -34,6 +35,7 @@
 #include "Util.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
@@ -49,6 +51,149 @@ class Aura;
     -quest sharing has to be corrected
     -FIX sending PartyMemberStats
 */
+
+namespace
+{
+    // A unit's party aura list as the client keeps it: its visible auras packed in slot order
+    PartyMemberAuraList BuildPartyMemberAuraList(Unit* unit)
+    {
+        PartyMemberAuraList list;
+        uint8 count = 0;
+        for (auto const& [slot, aurApp] : *unit->GetVisibleAuras())
+        {
+            if (count == MAX_AURAS_GROUP_UPDATE)
+                break;
+
+            list[count++] = { aurApp->GetBase()->GetId(), aurApp->GetClientFlags() };
+        }
+
+        return list;
+    }
+
+    // Removing an aura shifts the ones after it down, so every changed index is resent, cleared ones as 0.
+    // Returns the list now sent.
+    PartyMemberAuraList WritePartyMemberAuraChanges(WorldPacket& data, Unit* unit, PartyMemberAuraList const& sent)
+    {
+        PartyMemberAuraList const list = BuildPartyMemberAuraList(unit);
+        uint64 mask = 0;
+        for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
+            if (list[i] != sent[i])
+                mask |= uint64(1) << i;
+
+        data << uint64(mask);
+        for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
+        {
+            if (mask & (uint64(1) << i))
+            {
+                data << uint32(list[i].SpellId);
+                data << uint8(list[i].Flags);
+            }
+        }
+
+        return list;
+    }
+
+    // Returns the list written
+    PartyMemberAuraList WritePartyMemberAuraList(WorldPacket& data, Unit* unit)
+    {
+        PartyMemberAuraList const list = BuildPartyMemberAuraList(unit);
+        uint64 mask = 0;
+        std::size_t maskPos = data.wpos();
+        data << uint64(mask);                               // placeholder
+        for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE && list[i].SpellId; ++i)
+        {
+            mask |= uint64(1) << i;
+            data << uint32(list[i].SpellId);
+            data << uint8(list[i].Flags);
+        }
+
+        data.put<uint64>(maskPos, mask);
+        return list;
+    }
+
+    // A FULL list sent before the next update can differ from what the other viewers hold: the entries that differ
+    // become unknown, so that update resends them to all. Returns false when nothing differs.
+    bool MarkUnsyncedPartyMemberAuras(PartyMemberAuraList& sent, PartyMemberAuraList const& full)
+    {
+        bool unsynced = false;
+        for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
+        {
+            if (full[i] != sent[i])
+            {
+                sent[i] = PARTY_MEMBER_AURA_UNKNOWN;
+                unsynced = true;
+            }
+        }
+
+        return unsynced;
+    }
+
+    // Shared by the uninvite by guid and by name requests, so both follow the same rules
+    void UninviteFromGroupChecked(WorldSession* session, ObjectGuid guid, std::string const& name,
+        std::string const& reason)
+    {
+        Player* player = session->GetPlayer();
+
+        PartyResult res = player->CanUninviteFromGroup(guid);
+        if (res != ERR_PARTY_RESULT_OK)
+        {
+            if (res == ERR_PARTY_LFG_BOOT_NOT_ELIGIBLE_S)
+            {
+                if (Player* kickTarget = ObjectAccessor::FindConnectedPlayer(guid))
+                {
+                    if (Aura* dungeonCooldownAura = kickTarget->GetAura(lfg::LFG_SPELL_DUNGEON_COOLDOWN))
+                    {
+                        int32 elapsedTime = dungeonCooldownAura->GetMaxDuration() - dungeonCooldownAura->GetDuration();
+                        uint32 preventionTime =
+                            sWorld->getIntConfig(CONFIG_LFG_KICK_PREVENTION_TIMER) * IN_MILLISECONDS;
+                        if (static_cast<int32>(preventionTime) > elapsedTime)
+                        {
+                            session->SendPartyResult(PARTY_OP_UNINVITE, name, res,
+                                (preventionTime - elapsedTime) / IN_MILLISECONDS);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                session->SendPartyResult(PARTY_OP_UNINVITE, name, res);
+            }
+
+            return;
+        }
+
+        Group* grp = player->GetGroup();
+        if (!grp)
+            return;
+
+        // Xinef: do not allow to kick with empty reason, this will resend packet with given reason
+        if (grp->isLFGGroup(true) && reason.empty())
+        {
+            session->SendPartyResult(PARTY_OP_UNINVITE, name, ERR_VOTE_KICK_REASON_NEEDED);
+            return;
+        }
+
+        if (grp->IsLeader(guid) && !grp->isLFGGroup(true))
+        {
+            session->SendPartyResult(PARTY_OP_UNINVITE, name, ERR_NOT_LEADER);
+            return;
+        }
+
+        if (grp->IsMember(guid))
+        {
+            Player::RemoveFromGroup(grp, guid, GROUP_REMOVEMETHOD_KICK, player->GetGUID(), reason.c_str());
+            return;
+        }
+
+        if (Player* invited = grp->GetInvited(guid))
+        {
+            invited->UninviteFromGroup(true);
+            return;
+        }
+
+        session->SendPartyResult(PARTY_OP_UNINVITE, name, ERR_TARGET_NOT_IN_GROUP_S);
+    }
+}
 
 void WorldSession::SendPartyResult(PartyOperation operation, std::string const& member, PartyResult res, uint32 val /* = 0 */)
 {
@@ -367,61 +512,7 @@ void WorldSession::HandleGroupUninviteGuidOpcode(WorldPacket& recvData)
 
     sCharacterCache->GetCharacterNameByGuid(guid, name);
 
-    PartyResult res = GetPlayer()->CanUninviteFromGroup(guid);
-    if (res != ERR_PARTY_RESULT_OK)
-    {
-        if (res == ERR_PARTY_LFG_BOOT_NOT_ELIGIBLE_S)
-        {
-            if (Player* kickTarget = ObjectAccessor::FindConnectedPlayer(guid))
-            {
-                if (Aura* dungeonCooldownAura = kickTarget->GetAura(lfg::LFG_SPELL_DUNGEON_COOLDOWN))
-                {
-                    int32 elapsedTime = dungeonCooldownAura->GetMaxDuration() - dungeonCooldownAura->GetDuration();
-                    uint32 preventionTime = sWorld->getIntConfig(CONFIG_LFG_KICK_PREVENTION_TIMER) * IN_MILLISECONDS;
-                    if (static_cast<int32>(preventionTime) > elapsedTime)
-                    {
-                        SendPartyResult(PARTY_OP_UNINVITE, name, res, (preventionTime - elapsedTime) / IN_MILLISECONDS);
-                    }
-                }
-            }
-        } else
-        {
-            SendPartyResult(PARTY_OP_UNINVITE, name, res);
-        }
-
-        return;
-    }
-
-    Group* grp = GetPlayer()->GetGroup();
-    if (!grp)
-        return;
-
-    // Xinef: do not allow to kick with empty reason, this will resend packet with given reason
-    if (grp->isLFGGroup(true) && reason.empty())
-    {
-        SendPartyResult(PARTY_OP_UNINVITE, name, ERR_VOTE_KICK_REASON_NEEDED);
-        return;
-    }
-
-    if (grp->IsLeader(guid) && !grp->isLFGGroup(true))
-    {
-        SendPartyResult(PARTY_OP_UNINVITE, name, ERR_NOT_LEADER);
-        return;
-    }
-
-    if (grp->IsMember(guid))
-    {
-        Player::RemoveFromGroup(grp, guid, GROUP_REMOVEMETHOD_KICK, GetPlayer()->GetGUID(), reason.c_str());
-        return;
-    }
-
-    if (Player* player = grp->GetInvited(guid))
-    {
-        player->UninviteFromGroup(true);
-        return;
-    }
-
-    SendPartyResult(PARTY_OP_UNINVITE, name, ERR_TARGET_NOT_IN_GROUP_S);
+    UninviteFromGroupChecked(this, guid, name, reason);
 }
 
 void WorldSession::HandleGroupUninviteOpcode(WorldPacket& recvData)
@@ -447,26 +538,14 @@ void WorldSession::HandleGroupUninviteOpcode(WorldPacket& recvData)
         return;
     }
 
-    PartyResult res = GetPlayer()->CanUninviteFromGroup(grp->GetMemberGUID(membername));
-    if (res != ERR_PARTY_RESULT_OK)
+    ObjectGuid guid = grp->GetMemberGUID(membername);
+    if (!guid)
     {
-        SendPartyResult(PARTY_OP_UNINVITE, "", res);
-        return;
+        if (Player* invited = grp->GetInvited(membername))
+            guid = invited->GetGUID();
     }
 
-    if (ObjectGuid guid = grp->GetMemberGUID(membername))
-    {
-        Player::RemoveFromGroup(grp, guid, GROUP_REMOVEMETHOD_KICK, GetPlayer()->GetGUID());
-        return;
-    }
-
-    if (Player* player = grp->GetInvited(membername))
-    {
-        player->UninviteFromGroup(true);
-        return;
-    }
-
-    SendPartyResult(PARTY_OP_UNINVITE, membername, ERR_TARGET_NOT_IN_GROUP_S);
+    UninviteFromGroupChecked(this, guid, membername, "");
 }
 
 void WorldSession::HandleGroupSetLeaderOpcode(WorldPacket& recvData)
@@ -552,7 +631,7 @@ void WorldSession::HandleLootRoll(WorldPacket& recvData)
     ObjectGuid guid;
     uint32 itemSlot;
     uint8  rollType;
-    recvData >> guid;                  // guid of the item rolled
+    recvData >> guid;                  // guid of the looted object
     recvData >> itemSlot;
     recvData >> rollType;              // 0: pass, 1: need, 2: greed
 
@@ -569,7 +648,7 @@ void WorldSession::HandleLootRoll(WorldPacket& recvData)
         rollType = ROLL_PASS;
     }
 
-    if (!group->CountRollVote(GetPlayer()->GetGUID(), guid, rollType))
+    if (!group->CountRollVote(GetPlayer()->GetGUID(), guid, rollType, itemSlot))
         return;
 
     switch (rollType)
@@ -637,7 +716,7 @@ void WorldSession::HandleRaidTargetUpdateOpcode(WorldPacket& recvData)
         ObjectGuid guid;
         recvData >> guid;
 
-        if (guid.IsPlayer())
+        if (guid.IsPlayer() && !group->IsMember(guid))
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(guid);
 
@@ -678,7 +757,7 @@ void WorldSession::HandleGroupChangeSubGroupOpcode(WorldPacket& recvData)
 {
     // we will get correct pointer for group here, so we don't have to check if group is BG raid
     Group* group = GetPlayer()->GetGroup();
-    if (!group)
+    if (!group || !group->isRaidGroup())
         return;
 
     std::string name;
@@ -694,7 +773,11 @@ void WorldSession::HandleGroupChangeSubGroupOpcode(WorldPacket& recvData)
         return;
 
     if (!group->HasFreeSlotSubGroup(groupNr))
+    {
+        // The client already shows the member in the new group, the list puts it back
+        group->SendUpdateToPlayer(senderGuid);
         return;
+    }
 
     Player* movedPlayer = ObjectAccessor::FindPlayerByName(name, false);
     ObjectGuid guid;
@@ -746,20 +829,26 @@ void WorldSession::HandlePartyAssignmentOpcode(WorldPacket& recvData)
     recvData >> assignment >> apply;
     recvData >> guid;
 
+    GroupMemberFlags flag;
     switch (assignment)
     {
         case GROUP_ASSIGN_MAINASSIST:
-            group->RemoveUniqueGroupMemberFlag(MEMBER_FLAG_MAINASSIST);
-            group->SetGroupMemberFlag(guid, apply, MEMBER_FLAG_MAINASSIST);
+            flag = MEMBER_FLAG_MAINASSIST;
             break;
         case GROUP_ASSIGN_MAINTANK:
-            group->RemoveUniqueGroupMemberFlag(MEMBER_FLAG_MAINTANK);           // Remove main assist flag from current if any.
-            group->SetGroupMemberFlag(guid, apply, MEMBER_FLAG_MAINTANK);
-        default:
+            flag = MEMBER_FLAG_MAINTANK;
             break;
+        default:
+            return;
     }
 
-    group->SendUpdate();
+    if (!apply && guid.IsEmpty())
+    {
+        group->RemoveUniqueGroupMemberFlag(flag);
+        group->SendUpdate();
+    }
+    else
+        group->SetGroupMemberFlag(guid, apply, flag);
 }
 
 void WorldSession::HandleRaidReadyCheckOpcode(WorldPacket& recvData)
@@ -896,19 +985,7 @@ void WorldSession::BuildPartyMemberStatsChangedPacket(Player* player, WorldPacke
     }
 
     if (mask & GROUP_UPDATE_FLAG_AURAS)
-    {
-        uint64 auramask = player->GetAuraUpdateMaskForRaid();
-        *data << uint64(auramask);
-        for (uint32 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
-        {
-            if (auramask & (uint64(1) << i))
-            {
-                AuraApplication const* aurApp = player->GetVisibleAura(i);
-                *data << uint32(aurApp ? aurApp->GetBase()->GetId() : 0);
-                *data << uint8(aurApp ? aurApp->GetFlags() : 0);
-            }
-        }
-    }
+        player->SetSentPartyAuras(WritePartyMemberAuraChanges(*data, player, player->GetSentPartyAuras()));
 
     Pet* pet = player->GetPet();
     if (mask & GROUP_UPDATE_FLAG_PET_GUID)
@@ -978,19 +1055,7 @@ void WorldSession::BuildPartyMemberStatsChangedPacket(Player* player, WorldPacke
     if (mask & GROUP_UPDATE_FLAG_PET_AURAS)
     {
         if (pet)
-        {
-            uint64 auramask = pet->GetAuraUpdateMaskForRaid();
-            *data << uint64(auramask);
-            for (uint32 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
-            {
-                if (auramask & (uint64(1) << i))
-                {
-                    AuraApplication const* aurApp = pet->GetVisibleAura(i);
-                    *data << uint32(aurApp ? aurApp->GetBase()->GetId() : 0);
-                    *data << uint8(aurApp ? aurApp->GetFlags() : 0);
-                }
-            }
-        }
+            pet->SetSentPartyAuras(WritePartyMemberAuraChanges(*data, pet, pet->GetSentPartyAuras()));
         else
             *data << uint64(0);
     }
@@ -1002,6 +1067,17 @@ void WorldSession::BuildPartyMemberStatsChangedPacket(Player* player, WorldPacke
         else
             *data << uint32(0);
     }
+}
+
+void Group::SyncSentPartyAuras(Player* player)
+{
+    uint32 const mask = player->GetGroupUpdateFlag();
+    if (mask & GROUP_UPDATE_FLAG_AURAS)
+        player->SetSentPartyAuras(BuildPartyMemberAuraList(player));
+
+    if (mask & GROUP_UPDATE_FLAG_PET_AURAS)
+        if (Pet* pet = player->GetPet())
+            pet->SetSentPartyAuras(BuildPartyMemberAuraList(pet));
 }
 
 /*this procedure handles clients CMSG_REQUEST_PARTY_MEMBER_STATS request*/
@@ -1079,20 +1155,7 @@ void WorldSession::HandleRequestPartyMemberStatsOpcode(WorldPacket& recvData)
     data << uint16(player->GetPositionX());                 // GROUP_UPDATE_FLAG_POSITION
     data << uint16(player->GetPositionY());                 // GROUP_UPDATE_FLAG_POSITION
 
-    uint64 auraMask = 0;
-    std::size_t maskPos = data.wpos();
-    data << uint64(auraMask);                               // placeholder
-    for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
-    {
-        if (AuraApplication const* aurApp = player->GetVisibleAura(i))
-        {
-            auraMask |= uint64(1) << i;
-            data << uint32(aurApp->GetBase()->GetId());
-            data << uint8(aurApp->GetFlags());
-        }
-    }
-
-    data.put<uint64>(maskPos, auraMask);                    // GROUP_UPDATE_FLAG_AURAS
+    PartyMemberAuraList const auras = WritePartyMemberAuraList(data, player); // GROUP_UPDATE_FLAG_AURAS
 
     if (pet && (updateFlags & GROUP_UPDATE_FLAG_PET_GUID))
         data << pet->GetGUID();
@@ -1115,28 +1178,33 @@ void WorldSession::HandleRequestPartyMemberStatsOpcode(WorldPacket& recvData)
     if (pet && (updateFlags & GROUP_UPDATE_FLAG_PET_MAX_POWER))
         data << uint16(pet->GetMaxPower(pet->getPowerType()));
 
-    uint64 petAuraMask = 0;
-    maskPos = data.wpos();
-    data << uint64(petAuraMask);                            // placeholder
+    PartyMemberAuraList petAuras;
     if (pet)
-    {
-        for (uint8 i = 0; i < MAX_AURAS_GROUP_UPDATE; ++i)
-        {
-            if (AuraApplication const* aurApp = pet->GetVisibleAura(i))
-            {
-                petAuraMask |= uint64(1) << i;
-                data << uint32(aurApp->GetBase()->GetId());
-                data << uint8(aurApp->GetFlags());
-            }
-        }
-    }
-
-    data.put<uint64>(maskPos, petAuraMask);                 // GROUP_UPDATE_FLAG_PET_AURAS
+        petAuras = WritePartyMemberAuraList(data, pet);     // GROUP_UPDATE_FLAG_PET_AURAS
+    else
+        data << uint64(0);
 
     if (updateFlags & GROUP_UPDATE_FLAG_VEHICLE_SEAT)
         data << uint32(player->GetVehicle()->GetVehicleInfo()->m_seatID[player->m_movementInfo.transport.seat]);
 
     SendPacket(&data);
+
+    PartyMemberAuraList sent = player->GetSentPartyAuras();
+    if (MarkUnsyncedPartyMemberAuras(sent, auras))
+    {
+        player->SetSentPartyAuras(sent);
+        player->SetGroupUpdateFlag(GROUP_UPDATE_FLAG_AURAS);
+    }
+
+    if (pet)
+    {
+        PartyMemberAuraList petSent = pet->GetSentPartyAuras();
+        if (MarkUnsyncedPartyMemberAuras(petSent, petAuras))
+        {
+            pet->SetSentPartyAuras(petSent);
+            player->SetGroupUpdateFlag(GROUP_UPDATE_FLAG_PET_AURAS);
+        }
+    }
 }
 
 void WorldSession::HandleRequestRaidInfoOpcode(WorldPacket& /*recvData*/)
@@ -1234,6 +1302,5 @@ void WorldSession::HandleGroupSwapSubGroupOpcode(WorldPacket& recv_data)
         return;
     }
 
-    group->ChangeMembersGroup(guid1, groupId2);
-    group->ChangeMembersGroup(guid2, groupId1);
+    group->SwapMembersGroup(guid1, guid2);
 }

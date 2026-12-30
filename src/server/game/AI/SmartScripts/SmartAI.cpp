@@ -28,6 +28,7 @@
 #include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "Vehicle.h"
+#include "WaypointMgr.h"
 
 SmartAI::SmartAI(Creature* c) : CreatureAI(c)
 {
@@ -286,7 +287,8 @@ bool SmartAI::LoadPath(uint32 entry, PathSource pathSource)
         }
         case PathSource::WAYPOINT_MGR:
         {
-            mWayPoints = sWaypointMgr->GetPath(entry);
+            _sharedWayPoints = sWaypointMgr->GetSharedPath(entry);
+            mWayPoints = _sharedWayPoints.get();
             if (!mWayPoints)
             {
                 GetScript()->SetPathId(0);
@@ -778,7 +780,7 @@ void SmartAI::EnterEvadeMode(EvadeReason why)
     else if (mFollowGuid)
     {
         if (Unit* target = ObjectAccessor::GetUnit(*me, mFollowGuid))
-            me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle);
+            MoveToFollowTarget(target);
         me->ClearUnitState(UNIT_STATE_EVADE);
 
         // xinef: do not forget to reset scripts as we wont call reached home
@@ -875,7 +877,6 @@ void SmartAI::JustRespawned()
         me->RestoreFaction();
     mJustReset = true;
     JustReachedHome();
-    GetScript()->ProcessEventsFor(SMART_EVENT_RESPAWN);
     mFollowGuid.Clear();//do not reset follower on Reset(), we need it after combat evade
     mFollowDist = 0;
     mFollowAngle = 0;
@@ -885,6 +886,7 @@ void SmartAI::JustRespawned()
     mFollowCreditType = 0;
     mFollowArrivedAlive = true;
     aiDataSet.clear();
+    GetScript()->ProcessEventsFor(SMART_EVENT_RESPAWN);
 }
 
 void SmartAI::JustReachedHome()
@@ -1317,7 +1319,19 @@ void SmartAI::SetFollow(Unit* target, float dist, float angle, uint32 credit, ui
     mFollowArrivedEntry = end;
     mFollowArrivedAlive = !aliveState; // negate - 0 is alive
     mFollowCreditType = creditType;
-    me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle, MOTION_SLOT_ACTIVE, true, false);
+    MoveToFollowTarget(target);
+}
+
+void SmartAI::MoveToFollowTarget(Unit* target)
+{
+    // A creature the server moves is followed like a formation leader: keep its pace and catch up when behind.
+    // Formation distances don't count the follower's own size, so add it to keep the follow distance.
+    // A player, or a creature a player drives, possesses or charms, is followed at the follower's own speed:
+    // players and the creatures they drive or possess move without server splines.
+    if (target->IsCreature() && !target->GetCharmerGUID().IsPlayer())
+        me->GetMotionMaster()->MoveFormation(target, mFollowDist + me->GetCombatReach(), mFollowAngle, 0, 0, MOTION_SLOT_ACTIVE);
+    else
+        me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle, MOTION_SLOT_ACTIVE, true, false);
 }
 
 void SmartAI::StopFollow(bool complete)
@@ -1413,7 +1427,7 @@ void SmartAI::DistancingEnded()
 
 bool SmartAI::IsMainSpellPrevented(SpellInfo const* spellInfo) const
 {
-    if (me->GetSpellHistory()->IsSchoolLocked(spellInfo->GetSchoolMask()))
+    if (me->HasSpellHistory() && me->GetSpellHistory()->IsSchoolLocked(spellInfo->GetSchoolMask()))
         return true;
 
     if (spellInfo->PreventionType == SPELL_PREVENTION_TYPE_SILENCE && me->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SILENCED))

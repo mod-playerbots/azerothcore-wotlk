@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "ObjectAccessor.h"
 #include "Player.h"
 #include "SpellAuraEffects.h"
 #include "SpellHistory.h"
@@ -335,7 +336,7 @@ class spell_warr_slam : public SpellScript
             {
                 if (Unit* target = GetHitUnit())
                 {
-                    caster->SendSpellMiss(target, SPELL_WARRIOR_SLAM, missInfo);
+                    caster->SendTriggeredSpellMiss(target, SPELL_WARRIOR_SLAM, missInfo);
                 }
             }
         }
@@ -402,7 +403,7 @@ class spell_warr_execute : public SpellScript
             {
                 if (Unit* target = GetHitUnit())
                 {
-                    caster->SendSpellMiss(target, SPELL_WARRIOR_EXECUTE, missInfo);
+                    caster->SendTriggeredSpellMiss(target, SPELL_WARRIOR_EXECUTE, missInfo);
                 }
             }
         }
@@ -448,14 +449,19 @@ class spell_warr_concussion_blow : public SpellScript
 {
     PrepareSpellScript(spell_warr_concussion_blow);
 
-    void HandleDummy(SpellEffIndex /*effIndex*/)
+    void HandleDamage(SpellEffIndex /*effIndex*/)
     {
-        SetHitDamage(CalculatePct(GetCaster()->GetTotalAttackPowerValue(BASE_ATTACK), GetEffectValue()));
+        if (Unit* caster = GetCaster())
+        {
+            int32 pct = GetSpellInfo()->Effects[EFFECT_2].CalcValue();
+            SetEffectValue(CalculatePct(caster->GetTotalAttackPowerValue(BASE_ATTACK), pct));
+        }
     }
 
     void Register() override
     {
-        OnEffectHitTarget += SpellEffectFn(spell_warr_concussion_blow::HandleDummy, EFFECT_2, SPELL_EFFECT_DUMMY);
+        OnEffectLaunchTarget += SpellEffectFn(spell_warr_concussion_blow::HandleDamage,
+            EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
     }
 };
 
@@ -1189,7 +1195,7 @@ class spell_warr_sword_and_board : public AuraScript
         // Shield Slam category
         GetTarget()->GetSpellHistory()->ResetCooldowns([](SpellHistory::CooldownStorageType::iterator itr) -> bool
         {
-            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itr->first);
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itr->first.SpellId);
             return itr->second.CategoryId == 1209 || (spellInfo && spellInfo->GetCategory() == 1209);
         }, true);
     }

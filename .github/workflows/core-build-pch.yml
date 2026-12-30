@@ -50,10 +50,12 @@ jobs:
             compiler:
               CC: clang-18
               CXX: clang++-18
+            testing: true
           - os: ubuntu-26.04
             compiler:
               CC: clang-21
               CXX: clang++-21
+            testing: false
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }}-${{ matrix.compiler.CC }}-pch
     if: github.repository == 'mod-playerbots/azerothcore-wotlk' && !github.event.pull_request.draft
@@ -65,3 +67,4 @@ jobs:
           CXX: ${{ matrix.compiler.CXX }}
           pch: true
           modules: true   # optional: include modules in PCH build
+          testing: ${{ matrix.testing }}
