@@ -25,6 +25,7 @@
 #include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "PassiveAI.h"
 #include "Pet.h"
@@ -34,9 +35,11 @@
 #include "SmartAI.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
+#include "SpellInfo.h"
 #include "TaskScheduler.h"
 #include "WaypointMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldState.h"
 #include "WorldStateDefines.h"
 
@@ -324,23 +327,39 @@ struct npc_training_dummy : NullCreatureAI
         if (!attacker || damageType == DOT)
             return;
 
-        _combatTimer[attacker->GetGUID()] = 5s;
+        RefreshCombatTimer(attacker);
+    }
 
-        // Pet attacks engage the owner via propagation without firing
-        // JustEnteredCombat here, so track the owner's timer too.
-        if (Unit* owner = attacker->GetCharmerOrOwner())
-            if (me->GetCombatManager().IsInCombatWith(owner))
-                _combatTimer[owner->GetGUID()] = 5s;
+    void SpellHit(Unit* caster, SpellInfo const* spellInfo) override
+    {
+        // Harmful spells without direct damage never reach the timer in DamageTaken
+        if (!caster || spellInfo->IsPositive())
+            return;
+
+        RefreshCombatTimer(caster);
     }
 
     void UpdateAI(uint32 diff) override
     {
         for (auto itr = _combatTimer.begin(); itr != _combatTimer.end();)
         {
-            itr->second -= Milliseconds(diff);
+            // The 5 seconds only start once the attacker stops channeling on the dummy
+            Unit* attacker = ObjectAccessor::GetUnit(*me, itr->first);
+            if (attacker && attacker->GetGuidValue(UNIT_FIELD_CHANNEL_OBJECT) == me->GetGUID())
+            {
+                itr->second = 5s;
+
+                // A pet's channel holds its owner too. Only update an existing timer: adding one could invalidate itr
+                if (Unit* owner = attacker->GetCharmerOrOwner())
+                    if (auto ownerItr = _combatTimer.find(owner->GetGUID()); ownerItr != _combatTimer.end())
+                        ownerItr->second = 5s;
+            }
+            else
+                itr->second -= Milliseconds(diff);
+
             if (itr->second <= 0s)
             {
-                // The attacker has not dealt any damage to the dummy for over 5 seconds. End combat.
+                // Nothing has refreshed the attacker's timer for 5 seconds. End combat.
                 auto const& pveRefs = me->GetCombatManager().GetPvECombatRefs();
                 auto it = pveRefs.find(itr->first);
                 if (it != pveRefs.end())
@@ -354,6 +373,17 @@ struct npc_training_dummy : NullCreatureAI
     }
 
 private:
+    void RefreshCombatTimer(Unit* attacker)
+    {
+        _combatTimer[attacker->GetGUID()] = 5s;
+
+        // Pet attacks engage the owner via propagation without firing
+        // JustEnteredCombat here, so track the owner's timer too.
+        if (Unit* owner = attacker->GetCharmerOrOwner())
+            if (me->GetCombatManager().IsInCombatWith(owner))
+                _combatTimer[owner->GetGUID()] = 5s;
+    }
+
     std::unordered_map<ObjectGuid, Milliseconds> _combatTimer;
 };
 
@@ -604,102 +634,6 @@ public:
     CreatureAI* GetAI(Creature* creature) const override
     {
         return new npc_air_force_botsAI(creature);
-    }
-};
-
-/*########
-# npc_chicken_cluck
-#########*/
-
-enum ChickenCluck
-{
-    EMOTE_HELLO         = 0,
-    EMOTE_CLUCK_TEXT    = 2,
-
-    QUEST_CLUCK         = 3861
-};
-
-class npc_chicken_cluck : public CreatureScript
-{
-public:
-    npc_chicken_cluck() : CreatureScript("npc_chicken_cluck") { }
-
-    struct npc_chicken_cluckAI : public ScriptedAI
-    {
-        npc_chicken_cluckAI(Creature* creature) : ScriptedAI(creature) { }
-
-        uint32 ResetFlagTimer;
-
-        void Reset() override
-        {
-            ResetFlagTimer = 120000;
-            me->SetFaction(FACTION_PREY);
-            me->RemoveNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
-        }
-
-        void JustEngagedWith(Unit* /*who*/) override { }
-
-        void UpdateAI(uint32 diff) override
-        {
-            // Reset flags after a certain time has passed so that the next player has to start the 'event' again
-            if (me->HasNpcFlag(UNIT_NPC_FLAG_QUESTGIVER))
-            {
-                if (ResetFlagTimer <= diff)
-                {
-                    EnterEvadeMode();
-                    return;
-                }
-                else
-                    ResetFlagTimer -= diff;
-            }
-
-            if (UpdateVictim())
-                DoMeleeAttackIfReady();
-        }
-
-        void ReceiveEmote(Player* player, uint32 emote) override
-        {
-            switch (emote)
-            {
-                case TEXT_EMOTE_CHICKEN:
-                    if (player->GetQuestStatus(QUEST_CLUCK) == QUEST_STATUS_NONE && rand() % 30 == 1)
-                    {
-                        me->SetNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
-                        me->SetFaction(FACTION_FRIENDLY);
-                        Talk(EMOTE_HELLO);
-                    }
-                    break;
-                case TEXT_EMOTE_CHEER:
-                    if (player->GetQuestStatus(QUEST_CLUCK) == QUEST_STATUS_COMPLETE)
-                    {
-                        me->SetNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
-                        me->SetFaction(FACTION_FRIENDLY);
-                        Talk(EMOTE_CLUCK_TEXT);
-                    }
-                    break;
-            }
-        }
-    };
-
-    CreatureAI* GetAI(Creature* creature) const override
-    {
-        return new npc_chicken_cluckAI(creature);
-    }
-
-    bool OnQuestAccept(Player* /*player*/, Creature* creature, Quest const* quest) override
-    {
-        if (quest->GetQuestId() == QUEST_CLUCK)
-            CAST_AI(npc_chicken_cluck::npc_chicken_cluckAI, creature->AI())->Reset();
-
-        return true;
-    }
-
-    bool OnQuestComplete(Player* /*player*/, Creature* creature, Quest const* quest) override
-    {
-        if (quest->GetQuestId() == QUEST_CLUCK)
-            CAST_AI(npc_chicken_cluck::npc_chicken_cluckAI, creature->AI())->Reset();
-
-        return true;
     }
 };
 
@@ -2710,7 +2644,6 @@ void AddSC_npcs_special()
     RegisterCreatureAI(npc_training_dummy);
     new npc_venomhide_hatchling();
     new npc_air_force_bots();
-    new npc_chicken_cluck();
     new npc_dancing_flames();
     new npc_doctor();
     new npc_injured_patient();

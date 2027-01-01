@@ -27,6 +27,8 @@
 #include "WorldSession.h"
 #include "IntegrationTestFixture.h"
 #include "gtest/gtest.h"
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace
@@ -55,6 +57,8 @@ namespace
         {
             _sent.push_back(*data);
         }
+
+        bool HasBroadcastRecipients(Player const* /*skipped_rcvr*/) const override { return true; }
 
         void ClearSentPackets() { _sent.clear(); }
         std::vector<WorldPacket> const& SentPackets() const { return _sent; }
@@ -272,6 +276,26 @@ TEST_F(ControlledMoverValidationTest, SelfUnderMapStillKillsPlayer)
     EXPECT_FALSE(Victim->IsAlive());
     EXPECT_EQ(Victim->GetHealth(), 0u);
     EXPECT_TRUE(Victim->HasPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS));
+}
+
+// After a tiny fall the client keeps its fall timer, so the start height stays at the top while the player walks downhill
+// cppcheck-suppress syntaxError
+TEST_F(ControlledMoverValidationTest, StepDownAfterWalkingDownhillDealsNoFallDamage)
+{
+    Position top = StartPos;
+    top.m_positionZ = 100.0f;
+    Position slope = StartPos;
+    slope.m_positionZ = 71.0f;
+    Position bottom = StartPos;
+    bottom.m_positionZ = 70.0f;
+
+    Victim->UpdateFallInformationIfNeed(MakeMovementInfo(Victim, top, 16), MSG_MOVE_HEARTBEAT);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the walk, long enough for a fall that hurts
+    Victim->UpdateFallInformationIfNeed(MakeMovementInfo(Victim, slope, 33), MSG_MOVE_HEARTBEAT);
+
+    Victim->HandleFall(MakeMovementInfo(Victim, bottom, 300));
+
+    EXPECT_EQ(Victim->GetHealth(), VICTIM_MAX_HEALTH);
 }
 
 // cppcheck-suppress syntaxError

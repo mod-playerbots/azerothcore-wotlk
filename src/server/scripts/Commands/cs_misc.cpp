@@ -16,6 +16,7 @@
  */
 
 #include "AccountMgr.h"
+#include "ArenaSpectator.h"
 #include "ArenaTeamMgr.h"
 #include "BattlegroundMgr.h"
 #include "CellImpl.h"
@@ -40,6 +41,7 @@
 #include "MiscPackets.h"
 #include "MovementGenerator.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "PacketLog.h"
 #include "Pet.h"
 #include "Player.h"
@@ -54,6 +56,7 @@
 #include "Tokenize.h"
 #include "Transport.h"
 #include "WeatherMgr.h"
+#include "WorldConfig.h"
 #include "WorldSessionMgr.h"
 #include <unordered_set>
 
@@ -494,7 +497,8 @@ public:
         auto SetCommentatorMod = [&](bool enable)
         {
             handler->SendNotification(enable ? "Commentator mode on" : "Commentator mode off");
-            session->GetPlayer()->SetCommentator(enable);
+            // The command also gives the commentator camera outside arenas.
+            ArenaSpectator::SetCommentatorMode(session->GetPlayer(), enable, enable);
         };
 
         if (!enableArg)
@@ -1168,7 +1172,7 @@ public:
             SpellHistory::Clock::time_point const now = GameTime::GetSystemTime();
             target->GetSpellHistory()->ResetCooldowns([spellId, spellCategory, familyName, &itemCategories, now](SpellHistory::CooldownStorageType::iterator itr) -> bool
             {
-                if (itr->first == spellId)
+                if (itr->first.SpellId == spellId)
                     return true;
 
                 // A holder whose category hold ended keeps its own, longer cooldown
@@ -1179,7 +1183,7 @@ public:
                 if (!blocksSpell)
                     return false;
 
-                SpellInfo const* holderInfo = sSpellMgr->GetSpellInfo(itr->first);
+                SpellInfo const* holderInfo = sSpellMgr->GetSpellInfo(itr->first.SpellId);
                 return holderInfo && holderInfo->SpellFamilyName == familyName;
             }, true);
             handler->PSendSysMessage(LANG_REMOVE_COOLDOWN, spell.value()->Id, target == handler->GetSession()->GetPlayer() ? handler->GetAcoreString(LANG_YOU) : nameLink);
@@ -1488,7 +1492,9 @@ public:
         }
 
         Player* player = handler->GetSession()->GetPlayer();
-        uint32 zone_id = player->GetZoneId();
+        uint32 zone_id = 0;
+        uint32 area_id = 0;
+        player->GetZoneAndAreaId(zone_id, area_id);
 
         GraveyardStruct const* graveyard = sGraveyard->GetClosestGraveyard(player, teamId);
 
@@ -1496,7 +1502,14 @@ public:
         {
             uint32 graveyardId = graveyard->ID;
 
-            GraveyardData const* data = sGraveyard->FindGraveyardData(graveyardId, zone_id);
+            uint32 linkedId = area_id;
+            GraveyardData const* data = sGraveyard->FindGraveyardData(graveyardId, linkedId);
+            if (!data || !data->IsNeutralOrFriendlyToTeam(teamId))
+            {
+                linkedId = zone_id;
+                data = sGraveyard->FindGraveyardData(graveyardId, linkedId);
+            }
+
             if (!data)
             {
                 handler->SendErrorMessage(LANG_COMMAND_GRAVEYARDERROR, graveyardId);
@@ -1518,7 +1531,7 @@ public:
                 team_name = handler->GetAcoreString(LANG_COMMAND_GRAVEYARD_ALLIANCE);
             }
 
-            handler->PSendSysMessage(LANG_COMMAND_GRAVEYARDNEAREST, graveyardId, team_name, zone_id);
+            handler->PSendSysMessage(LANG_COMMAND_GRAVEYARDNEAREST, graveyardId, team_name, linkedId);
         }
         else
         {

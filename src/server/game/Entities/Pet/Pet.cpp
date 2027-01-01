@@ -36,8 +36,10 @@
 #include "SpellMgr.h"
 #include "Unit.h"
 #include "Util.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <utility>
 
 Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID() : ObjectGuid::Empty),
     m_usedTalentCount(0),
@@ -57,6 +59,7 @@ Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID
     ASSERT(m_owner && m_owner->IsPlayer());
 
     m_unitTypeMask |= UNIT_MASK_PET;
+    ResetSentPartyAuras();
 
     if (type == HUNTER_PET)
         m_unitTypeMask |= UNIT_MASK_HUNTER_PET;
@@ -435,7 +438,9 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
         {
             _LoadSpells(holder.GetPreparedResult(PetLoadQueryHolder::SPELLS));
             InitTalentForLevel(); // re-init to check talent count
-            GetSpellHistory()->LoadFromDB<Pet>(holder.GetPreparedResult(PetLoadQueryHolder::COOLDOWNS));
+            if (PreparedQueryResult cooldownsResult = holder.GetPreparedResult(PetLoadQueryHolder::COOLDOWNS))
+                GetSpellHistory()->LoadFromDB<Pet>(std::move(cooldownsResult));
+
             LearnPetPassives();
             InitLevelupSpellsForLevel();
             if (GetMap()->IsBattleArena())
@@ -553,7 +558,9 @@ void Pet::SavePetToDB(PetSaveMode mode)
         RemoveAllAuras();
 
     _SaveSpells(trans);
-    GetSpellHistory()->SaveToDB<Pet>(trans);
+    if (HasSpellHistory())
+        GetSpellHistory()->SaveToDB<Pet>(trans);
+
     CharacterDatabase.CommitTransaction(trans);
 
     // current/stable/not_in_slot
@@ -592,7 +599,11 @@ void Pet::SavePetToDB(PetSaveMode mode)
 
         if (owner->GetPetStable()->CurrentPet && owner->GetPetStable()->CurrentPet->PetNumber == m_charmInfo->GetPetNumber())
         {
-            FillPetInfo(&owner->GetPetStable()->CurrentPet.value());
+            PetStable::PetInfo& petInfo = owner->GetPetStable()->CurrentPet.value();
+            FillPetInfo(&petInfo);
+            // RemoveAllAuras above can lower max health and mana, clamping both; the next summon reads this cache
+            petInfo.Health = curhealth;
+            petInfo.Mana = curmana;
         }
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CHAR_PET);
@@ -1110,6 +1121,8 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
 
         if (petType == HUNTER_PET || petType == SUMMON_PET)
         {
+            // The client plays the walk animation up to twice the walk speed, so a fast template walk hides the run
+            SetSpeed(MOVE_WALK, 1.0f);
             SetSpeed(MOVE_RUN, 1.15f);
         }
     }
@@ -1245,11 +1258,15 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                         {
                             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel * 3.5f - petlevel));
                             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel * 3.5f + petlevel));
-                            AddAura(SPELL_PET_AVOIDANCE, this);
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
+                            AddAura(SPELL_SUMMON_HEAL, this);
+                            AddAura(SPELL_FIRE_ELEMENTAL_FIRE_SHIELD, this);
+                            AddAura(SPELL_DK_AVOIDANCE, this);
+                            AddAura(SPELL_ORC_RACIAL_COMMAND_SHAMAN, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_03, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_01, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_02, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_03, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
                             AddAura(SPELL_FIRE_ELEMENTAL_SCALING_04, this);
                             break;
                         }
@@ -1257,11 +1274,15 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                         {
                             SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, float(petlevel * 2.0f - petlevel));
                             SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, float(petlevel * 2.0f + petlevel));
-                            AddAura(SPELL_PET_AVOIDANCE, this);
-                            AddAura(SPELL_HUNTER_PET_SCALING_04, this);
+                            AddAura(SPELL_SUMMON_HEAL, this);
+                            AddAura(SPELL_EARTH_ELEMENTAL_THREAT, this);
+                            AddAura(SPELL_DK_AVOIDANCE, this);
+                            AddAura(SPELL_ORC_RACIAL_COMMAND_SHAMAN, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_03, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_01, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_02, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_03, this);
+                            AddAura(SPELL_PET_SCALING_MASTER_06, this);
                             AddAura(SPELL_EARTH_ELEMENTAL_SCALING_04, this);
                             break;
                         }
@@ -1446,14 +1467,9 @@ bool Guardian::InitStatsForLevel(uint8 petlevel)
                 if (aur->GetEffect(0))
                     aur->GetEffect(0)->SetAmount(-aurEff->GetSpellInfo()->Effects[EFFECT_2].CalcValue());
 
-        // only the permanent ghoul is a pet
-        if (IsPet())
-        {
-            AddAura(SPELL_DK_PET_SCALING_01, this);
-            AddAura(SPELL_DK_PET_SCALING_02, this);
-            AddAura(SPELL_DK_PET_SCALING_03, this);
-        }
-
+        AddAura(SPELL_DK_PET_SCALING_01, this);
+        AddAura(SPELL_DK_PET_SCALING_02, this);
+        AddAura(SPELL_DK_PET_SCALING_03, this);
         AddAura(SPELL_PET_SCALING_MASTER_03, this);
         AddAura(SPELL_PET_SCALING_MASTER_06, this);
     }
@@ -1587,7 +1603,7 @@ void Pet::_LoadAuras(PreparedQueryResult result, uint32 timediff)
             }
 
             // avoid higher level auras if any, and adjust
-            SpellInfo const* scaledSpellInfo = spellInfo->GetAuraRankForLevel(GetLevel());
+            SpellInfo const* scaledSpellInfo = spellInfo->GetAuraRankForLevel(GetLevelForAuraRank());
             if (scaledSpellInfo != spellInfo)
                 spellInfo = scaledSpellInfo;
 
@@ -1643,7 +1659,7 @@ void Pet::_SaveAuras(CharacterDatabaseTransaction trans)
             continue;
 
         Aura* aura = itr->second;
-        if (aura->GetDuration() < 60 * IN_MILLISECONDS)
+        if (aura->IsExpired() || (!aura->IsPermanent() && aura->GetDuration() < 60 * IN_MILLISECONDS))
             continue;
 
         // dont save infinite negative auras! (lavas, transformations etc)
@@ -1822,18 +1838,6 @@ bool Pet::addSpell(uint32 spellId, ActiveStates active /*= ACT_DECIDE*/, PetSpel
         CastSpell(this, spellId, true);
     else
         m_charmInfo->AddSpellToActionBar(spellInfo, newspell.active);
-
-    // unapply aura stats if dont meet requirements
-    if (Aura* aura = GetAura(spellId))
-    {
-        if (aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTHLESS_35_PERCENT ||
-                aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTH_ABOVE_75_PERCENT ||
-                aura->GetSpellInfo()->CasterAuraState == AURA_STATE_HEALTHLESS_20_PERCENT )
-            if (!HasAuraState((AuraStateType)aura->GetSpellInfo()->CasterAuraState))
-            {
-                aura->HandleAllEffects(aura->GetApplicationOfTarget(GetGUID()), AURA_EFFECT_HANDLE_REAL, false);
-            }
-    }
 
     ToggleAutocast(spellInfo, (newspell.active == ACT_ENABLED));
 
@@ -2317,11 +2321,15 @@ void Pet::CastPetAuras(bool current)
 
     for (PetAuraSet::const_iterator itr = owner->m_petAuras.begin(); itr != owner->m_petAuras.end();)
     {
-        PetAura const* pa = *itr;
+        auto const [spellId, effIndex] = *itr;
         ++itr;
 
+        PetAura const* pa = sSpellMgr->GetPetAura(spellId, effIndex);
+        if (!pa)
+            continue;
+
         if (!current && pa->IsRemovedOnChangePet())
-            owner->RemovePetAura(pa);
+            owner->RemovePetAura(spellId, effIndex);
         else
             CastPetAura(pa);
     }
@@ -2418,6 +2426,15 @@ void Pet::FillPetInfo(PetStable::PetInfo* petInfo) const
 Player* Pet::GetOwner() const
 {
     return m_owner;
+}
+
+void Pet::SetActionsDisabled(bool disable)
+{
+    if (_actionsDisabled == disable)
+        return;
+
+    _actionsDisabled = disable;
+    m_owner->SendPetMode(this);
 }
 
 std::string Pet::GenerateActionBarData() const

@@ -19,6 +19,7 @@
 #include "AccountMgr.h"
 #include "BattlegroundAV.h"
 #include "CellImpl.h"
+#include "CombatLogPackets.h"
 #include "CreatureAISelector.h"
 #include "DisableMgr.h"
 #include "GameObjectAI.h"
@@ -37,6 +38,7 @@
 #include "Transport.h"
 #include "UpdateFieldFlags.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include <G3D/Box.h>
 #include <G3D/CoordinateFrame.h>
 #include <G3D/Quat.h>
@@ -132,6 +134,9 @@ namespace
             return false;
 
         if (go->HasGameObjectFlag(GO_FLAG_NOT_SELECTABLE))
+            return false;
+
+        if (player->HasUnitFlag(UNIT_FLAG_IMMUNE) && go->GetGOInfo()->CannotBeUsedUnderImmunity())
             return false;
 
         if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && go->GetGOInfo()->chest.groupLootRules && !go->IsLootAllowedFor(player))
@@ -846,7 +851,9 @@ void GameObject::Update(uint32 diff)
                     time_t now = GameTime::GetGameTime().count();
                     if (m_respawnTime <= now)            // timer expired
                     {
-                        ObjectGuid dbtableHighGuid = ObjectGuid::Create<HighGuid::GameObject>(GetEntry(), m_spawnId);
+                        // Linked respawns are keyed by the spawn's own id, not by the entry it rolled
+                        uint32 spawnEntry = m_goData ? m_goData->id : GetEntry();
+                        ObjectGuid dbtableHighGuid = ObjectGuid::Create<HighGuid::GameObject>(spawnEntry, m_spawnId);
                         time_t linkedRespawntime = GetMap()->GetLinkedRespawnTime(dbtableHighGuid);
                         if (linkedRespawntime)             // Can't respawn, the master is dead
                         {
@@ -908,6 +915,20 @@ void GameObject::Update(uint32 diff)
                         uint32 poolid = m_spawnId ? sPoolMgr->IsPartOfAPool<GameObject>(m_spawnId) : 0;
                         if (poolid)
                             sPoolMgr->UpdatePool<GameObject>(GetMap()->GetPoolData(), poolid, m_spawnId);
+                        else if (m_spawnId && m_goData && sObjectMgr->RollsSpawnEntry(m_goData, m_spawnId))
+                        {
+                            // The entry is part of the object guid: a spawn that rolls it respawns as a new object
+                            Map* map = GetMap();
+                            ObjectGuid::LowType spawnId = m_spawnId;
+                            map->RerollSpawnEntry(m_goData, spawnId);
+                            AddObjectToRemoveList();
+
+                            GameObject* go = new GameObject();
+                            if (!go->LoadGameObjectFromDB(spawnId, map, true))
+                                delete go;
+
+                            return;
+                        }
                         else
                             GetMap()->AddToMap(this);
                     }
@@ -1061,7 +1082,13 @@ void GameObject::Update(uint32 diff)
                             m_cooldownTime = GameTime::GetGameTimeMS().count() + (goInfo->trap.cooldown ? goInfo->trap.cooldown : uint32(4)) * IN_MILLISECONDS; // template or 4 seconds
 
                             if (goInfo->trap.type == 1)
+                            {
                                 SetLootState(GO_JUST_DEACTIVATED);
+                                // Single-use traps play their despawn animation when fired, e.g. eggs hatching open.
+                                // Owned and spell traps get it from Delete()
+                                if (!GetOwnerGUID() && !GetSpellId())
+                                    SendObjectDeSpawnAnim(GetGUID());
+                            }
                             else if (!goInfo->trap.type)
                                 SetLootState(GO_READY);
 
@@ -1306,7 +1333,10 @@ void GameObject::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask, bool 
     // update in loaded data (changing data only in this place)
     GameObjectData& data = sObjectMgr->NewGOData(m_spawnId);
 
-    data.id = GetEntry();
+    // Keep the spawn's own id, not the entry it rolled
+    if (!data.id || !sObjectMgr->RollsSpawnEntry(&data, m_spawnId))
+        data.id = GetEntry();
+
     data.mapid = mapid;
     data.phaseMask = phaseMask;
     data.posX = GetPositionX();
@@ -1331,7 +1361,7 @@ void GameObject::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask, bool 
 
     stmt = WorldDatabase.GetPreparedStatement(WORLD_INS_GAMEOBJECT);
     stmt->SetData(index++, m_spawnId);
-    stmt->SetData(index++, GetEntry());
+    stmt->SetData(index++, data.id);
     stmt->SetData(index++, uint16(mapid));
     stmt->SetData(index++, spawnMask);
     stmt->SetData(index++, GetPhaseMask());
@@ -1370,7 +1400,16 @@ bool GameObject::LoadGameObjectFromDB(ObjectGuid::LowType spawnId, Map* map, boo
         return false;
     }
 
-    uint32 entry = data->id;
+    // A respawn that came due while the grid was unloaded is rolled here: the timer is dropped below
+    // without going through Update()
+    if (time_t respawnTime = map->GetGORespawnTime(spawnId))
+        if (respawnTime <= GameTime::GetGameTime().count())
+            map->RerollSpawnEntry(data, spawnId);
+
+    uint32 entry = map->ChooseSpawnEntry(data, spawnId);
+    if (!entry) // its spawn group left this spawn point out
+        return false;
+
     //uint32 map_id = data->mapid;                          // already used before call
     uint32 phaseMask = data->phaseMask;
     float x = data->posX;
@@ -1432,15 +1471,25 @@ bool GameObject::LoadGameObjectFromDB(ObjectGuid::LowType spawnId, Map* map, boo
 void GameObject::DeleteFromDB()
 {
     GetMap()->RemoveGORespawnTime(m_spawnId);
+    GetMap()->ForgetSpawnEntry(SPAWN_TYPE_GAMEOBJECT, m_spawnId);
     sObjectMgr->DeleteGOData(m_spawnId);
+
+    WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
 
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT);
     stmt->SetData(0, m_spawnId);
-    WorldDatabase.Execute(stmt);
+    trans->Append(stmt);
 
     stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_EVENT_GAMEOBJECT);
     stmt->SetData(0, m_spawnId);
-    WorldDatabase.Execute(stmt);
+    trans->Append(stmt);
+
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_SPAWN_ENTRY);
+    stmt->SetData(0, uint8(SPAWN_TYPE_GAMEOBJECT));
+    stmt->SetData(1, m_spawnId);
+    trans->Append(stmt);
+
+    WorldDatabase.CommitTransaction(trans);
 }
 
 /*********************************************************/
@@ -1879,7 +1928,12 @@ void GameObject::Use(Unit* user)
                 m_cooldownTime = GameTime::GetGameTimeMS().count() + (goInfo->trap.cooldown ? goInfo->trap.cooldown :  uint32(4)) * IN_MILLISECONDS; // template or 4 seconds
 
                 if (goInfo->trap.type == 1)         // Deactivate after trigger
+                {
                     SetLootState(GO_JUST_DEACTIVATED);
+                    // Owned and spell traps get the despawn animation from Delete()
+                    if (!GetOwnerGUID() && !GetSpellId())
+                        SendObjectDeSpawnAnim(GetGUID());
+                }
 
                 return;
             }
@@ -2495,9 +2549,10 @@ void GameObject::EventInform(uint32 eventId)
 
 uint32 GameObject::GetScriptId() const
 {
+    // The spawn's script belongs to its own `id`: a spawn that rolled another entry uses that template's
     if (GameObjectData const* gameObjectData = GetGameObjectData())
-        if (uint32 scriptId = gameObjectData->ScriptId)
-            return scriptId;
+        if (gameObjectData->ScriptId && GetEntry() == gameObjectData->id)
+            return gameObjectData->ScriptId;
 
     return GetGOInfo()->ScriptId;
 }
@@ -2588,11 +2643,8 @@ void GameObject::ModifyHealth(int32 change, Unit* attackerOrHealer /*= nullptr*/
     sScriptMgr->OnGameObjectModifyHealth(this, attackerOrHealer, change, sSpellMgr->GetSpellInfo(spellId));
 
     // if the health isn't being changed, return
-    if (!change)
+    if (!change || !m_allowModifyDestructibleBuilding)
         return;
-
-    if (!m_allowModifyDestructibleBuilding)
-        change = 0;
 
     // prevent double destructions of the same object
     if (change < 0 && !m_goValue.Building.Health)
@@ -2608,20 +2660,16 @@ void GameObject::ModifyHealth(int32 change, Unit* attackerOrHealer /*= nullptr*/
     // Set the health bar, value = 255 * healthPct;
     SetGoAnimProgress(m_goValue.Building.Health * 255 / m_goValue.Building.MaxHealth);
 
-    Player* player = attackerOrHealer->GetCharmerOrOwnerPlayerOrPlayerItself();
-
-    // dealing damage, send packet
-    /// @todo: is there any packet for healing?
+    Player* player = attackerOrHealer ? attackerOrHealer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
     if (player)
     {
-        WorldPacket data(SMSG_DESTRUCTIBLE_BUILDING_DAMAGE, 8 + 8 + 8 + 4 + 4);
-        data << GetPackGUID();
-        data << attackerOrHealer->GetPackGUID();
-        data << player->GetPackGUID();
-        data << uint32(-change);                    // change  < 0 triggers SPELL_BUILDING_HEAL combat log event
-        // change >= 0 triggers SPELL_BUILDING_DAMAGE event
-        data << uint32(spellId);
-        player->SendDirectMessage(&data);
+        WorldPackets::CombatLog::DestructibleBuildingDamage packet;
+        packet.Building = GetGUID();
+        packet.Caster = attackerOrHealer->GetGUID();
+        packet.Owner = player->GetGUID();
+        packet.Damage = -change;
+        packet.SpellId = spellId;
+        SendMessageToSet(packet.Write(), true);
     }
 
     GameObjectDestructibleState newState = GetDestructibleState();
@@ -2634,7 +2682,12 @@ void GameObject::ModifyHealth(int32 change, Unit* attackerOrHealer /*= nullptr*/
         newState = GO_DESTRUCTIBLE_INTACT;
 
     if (newState == GetDestructibleState())
+    {
+        if (change < 0)
+            ToggleGameObjectFlag(GO_FLAG_IMPACT);
+
         return;
+    }
 
     SetDestructibleState(newState, player, false);
 }
@@ -2643,6 +2696,8 @@ void GameObject::SetDestructibleState(GameObjectDestructibleState state, Player*
 {
     // the user calling this must know he is already operating on destructible gameobject
     ASSERT(GetGoType() == GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING);
+
+    RemoveGameObjectFlag(GO_FLAG_IMPACT);
 
     switch (state)
     {
@@ -3003,6 +3058,11 @@ void GameObject::SetLootRecipient(Map* map)
 
 bool GameObject::IsLootAllowedFor(Player const* player) const
 {
+    if (player->HasPendingBind())
+    {
+        return false;
+    }
+
     if (!m_lootRecipient && !m_lootRecipientGroup)
     {
         return true;
@@ -3011,11 +3071,6 @@ bool GameObject::IsLootAllowedFor(Player const* player) const
     if (player->GetGUID() == m_lootRecipient)
     {
         return true;
-    }
-
-    if (player->HasPendingBind())
-    {
-        return false;
     }
 
     // if we dont have a group we arent the recipient

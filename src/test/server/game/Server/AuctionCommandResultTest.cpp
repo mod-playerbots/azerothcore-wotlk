@@ -163,10 +163,12 @@ protected:
         (*templates)[TEST_AUCTION_ITEM_ENTRY] = &_itemTemplate;
 
         // The test factions belong to no team: their auctioneers use the neutral house (cut 15%).
-        _houseEntry.houseId = TEST_NEUTRAL_HOUSE_ID;
-        _houseEntry.depositPercent = 25;
-        _houseEntry.cutPercent = 15;
-        sAuctionHouseStore.SetEntry(TEST_NEUTRAL_HOUSE_ID, &_houseEntry);
+        // The store owns the entry and deletes it in TearDown, so it cannot point at a fixture member.
+        _houseEntry = new AuctionHouseEntry{};
+        _houseEntry->houseId = TEST_NEUTRAL_HOUSE_ID;
+        _houseEntry->depositPercent = 25;
+        _houseEntry->cutPercent = 15;
+        sAuctionHouseStore.SetEntry(TEST_NEUTRAL_HOUSE_ID, _houseEntry);
 
         Actor = CreateTestPlayer(9601, "AuctionActor");
         Actor->SetName("AuctionActor");
@@ -208,6 +210,7 @@ protected:
         ObjectAccessor::RemoveObject<Player>(Actor);
 
         sAuctionHouseStore.SetEntry(TEST_NEUTRAL_HOUSE_ID, nullptr);
+        _houseEntry = nullptr;
 
         auto* templates = const_cast<std::vector<ItemTemplate*>*>(sObjectMgr->GetItemTemplateStoreFast());
         (*templates)[TEST_AUCTION_ITEM_ENTRY] = nullptr;
@@ -238,7 +241,7 @@ protected:
         auction->expire_time = 0;
         auction->bidder = bidder;
         auction->deposit = 0;
-        auction->auctionHouseEntry = &_houseEntry;
+        auction->auctionHouseEntry = _houseEntry;
         House()->AddAuction(auction);
         return auction;
     }
@@ -280,7 +283,7 @@ protected:
 
 private:
     ItemTemplate _itemTemplate{};
-    AuctionHouseEntry _houseEntry{};
+    AuctionHouseEntry* _houseEntry = nullptr;
     size_t _oldTemplateSize = 0;
     std::vector<Item*> _auctionItems;
 };
@@ -462,6 +465,22 @@ TEST_F(AuctionHandlerResultsTest, SellMoreThanTheStackGetsTriedToSplitMoreThanCo
     EXPECT_EQ(packet.read<uint32>(), uint32(EQUIP_ERR_TRIED_TO_SPLIT_MORE_THAN_COUNT));
     EXPECT_EQ(packet.rpos(), packet.size());
     EXPECT_EQ(item->GetCount(), 5u);
+}
+
+// A bank item can be put up for auction only while a banker is in range.
+TEST_F(AuctionHandlerResultsTest, SellBankItemWithoutBankerGetsItemNotFound)
+{
+    Item* item = AddItemToBackpack(1);
+    ASSERT_NE(item, nullptr);
+    Actor->SwapItem(item->GetPos(), uint16((INVENTORY_SLOT_BAG_0 << 8) | BANK_SLOT_ITEM_START));
+    ASSERT_EQ(Actor->GetItemByPos(INVENTORY_SLOT_BAG_0, BANK_SLOT_ITEM_START), item);
+    AuctionResultCapture::Sent.clear();
+
+    SendSellItem(item, 1);
+
+    WorldPacket& packet = Result(0, AUCTION_SELL_ITEM, ERR_AUCTION_ITEM_NOT_FOUND);
+    EXPECT_EQ(packet.rpos(), packet.size());
+    EXPECT_EQ(Actor->GetItemByPos(INVENTORY_SLOT_BAG_0, BANK_SLOT_ITEM_START), item);
 }
 
 // The client lets the owner cancel with 5% of the bid; the server charges the house cut (15% at a neutral house).

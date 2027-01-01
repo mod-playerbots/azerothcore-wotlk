@@ -35,6 +35,7 @@
 #include "StringConvert.h"
 #include "TOTP.h"
 #include "Util.h"
+#include "WorldConfig.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
 #include <unordered_map>
@@ -581,7 +582,6 @@ public:
                 break;
             case AOR_PASS_TOO_LONG:
                 handler->SendErrorMessage(LANG_PASSWORD_TOO_LONG);
-                sScriptMgr->OnFailedPasswordChange(handler->GetSession()->GetAccountId());
                 return false;
             default:
                 handler->SendErrorMessage(LANG_COMMAND_NOTCHANGEPASSWORD);

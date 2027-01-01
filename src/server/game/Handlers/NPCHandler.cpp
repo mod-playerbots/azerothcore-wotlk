@@ -31,6 +31,7 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Trainer.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <cmath>
@@ -153,7 +154,7 @@ void WorldSession::HandleGossipHelloOpcode(WorldPacket& recvData)
         return;
 
     // Check GossipHello conditions - block gossip opening if conditions not met
-    ConditionList gossipConditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_GOSSIP_HELLO, unit->GetEntry());
+    ConditionList const& gossipConditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_GOSSIP_HELLO, unit->GetEntry());
     if (!sConditionMgr->IsObjectMeetToConditions(_player, unit, gossipConditions))
         return;
 
@@ -613,8 +614,9 @@ void WorldSession::HandleBuyStableSlot(WorldPacket& recvData)
 
     recvData >> npcGUID;
 
-    if (!CheckStableMaster(npcGUID))
+    if (!GetPlayer()->GetNPCIfCanInteractWith(npcGUID, UNIT_NPC_FLAG_STABLEMASTER))
     {
+        LOG_DEBUG("network.opcode", "Stablemaster ({}) not found or you can't interact with him.", npcGUID.ToString());
         SendStableResult(STABLE_ERR_STABLE);
         return;
     }

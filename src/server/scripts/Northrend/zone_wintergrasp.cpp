@@ -21,6 +21,7 @@
 #include "BattlefieldWG.h"
 #include "CombatAI.h"
 #include "CreatureScript.h"
+#include "DBCStores.h"
 #include "GameGraveyard.h"
 #include "GameObjectAI.h"
 #include "GameObjectScript.h"
@@ -34,6 +35,8 @@
 #include "SpellScriptLoader.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldConfig.h"
+#include "WorldSession.h"
 #include <cmath>
 
 enum eWGqueuenpctext
@@ -300,15 +303,12 @@ public:
 
     bool OnGossipHello(Player* player, Creature* creature) override
     {
-        if (!sWorld->getBoolConfig(CONFIG_MINIGOB_MANABONK))
+        Battlefield* wintergrasp = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
+        if (!wintergrasp || !wintergrasp->IsEnabled())
             return false;
 
         if (creature->IsQuestGiver())
             player->PrepareQuestMenu(creature->GetGUID());
-
-        Battlefield* wintergrasp = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
-        if (!wintergrasp)
-            return true;
 
         if (wintergrasp->IsWarTime())
         {
@@ -619,7 +619,7 @@ public:
             if (!quest)
                 continue;
 
-            ConditionList conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, quest->GetQuestId());
+            ConditionList const& conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, quest->GetQuestId());
             if (!sConditionMgr->IsObjectMeetToConditions(player, conditions))
                 continue;
 
@@ -647,7 +647,7 @@ public:
             if (!quest)
                 continue;
 
-            ConditionList conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, quest->GetQuestId());
+            ConditionList const& conditions = sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_QUEST_AVAILABLE, quest->GetQuestId());
             if (!sConditionMgr->IsObjectMeetToConditions(player, conditions))
                 continue;
 

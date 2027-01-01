@@ -25,10 +25,11 @@
 #include "MoveSplineInit.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "SmartScriptMgr.h"
 #include "Spell.h"
 #include "Transport.h"
-#include "SmartScriptMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 
 inline G3D::Vector3 PositionToVector3(Position const& p) { return { p.GetPositionX(), p.GetPositionY(), p.GetPositionZ() }; }
 
@@ -47,6 +48,11 @@ WaypointMovementGenerator<Creature>::WaypointMovementGenerator(WaypointPath& pat
     i_path = &path;
 }
 
+WaypointMovementGenerator<Creature>::~WaypointMovementGenerator()
+{
+    i_path = nullptr;
+}
+
 void WaypointMovementGenerator<Creature>::DoInitialize(Creature* creature)
 {
     _done = false;
@@ -60,7 +66,8 @@ void WaypointMovementGenerator<Creature>::DoInitialize(Creature* creature)
         {
             default:
             case PathSource::WAYPOINT_MGR:
-                i_path = sWaypointMgr->GetPath(_pathId);
+                _sharedPath = sWaypointMgr->GetSharedPath(_pathId);
+                i_path = _sharedPath.get();
                 break;
             case PathSource::SMART_WAYPOINT_MGR:
                 i_path = sSmartWaypointMgr->GetPath(_pathId);
@@ -145,7 +152,10 @@ void WaypointMovementGenerator<Creature>::ProcessWaypointArrival(Creature* creat
 
     bool pathEnded = (i_currentNode == i_path->Nodes.size() - 1) && !_repeating && !_done;
     if (pathEnded)
+    {
         _done = true;
+        creature->ClearUnitState(UNIT_STATE_ROAMING_MOVE);
+    }
 
     UpdateHomePosition(creature, waypoint);
 
@@ -221,6 +231,9 @@ void WaypointMovementGenerator<Creature>::StartMove(Creature* creature, bool rel
     if (!creature->IsAlive())
         return;
 
+    // Only the catmullrom branch below tracks node passages on the spline
+    _smoothSplineLaunched = false;
+
     // Step two: node selection is done, build spline data
     creature->AddUnitState(UNIT_STATE_ROAMING_MOVE);
     WaypointNode const& waypoint = i_path->Nodes.at(i_currentNode);
@@ -238,7 +251,11 @@ void WaypointMovementGenerator<Creature>::StartMove(Creature* creature, bool rel
 
         bool hasDelayInSegment = false;
         uint32 segmentNodes = 0;
-        for (uint32 i = 0; i < i_path->Nodes.size(); ++i)
+
+        // A non-repeating path ends at its last node; only a repeating one wraps around to the first
+        uint32 const nodeCount = _repeating ? i_path->Nodes.size() : i_path->Nodes.size() - i_currentNode;
+
+        for (uint32 i = 0; i < nodeCount; ++i)
         {
             uint32 idx = (i_currentNode + i) % i_path->Nodes.size();
             WaypointNode const& node = i_path->Nodes.at(idx);
@@ -404,6 +421,10 @@ bool WaypointMovementGenerator<Creature>::DoUpdate(Creature* creature, uint32 di
             creature->UpdateWaypointID(wpId);
             creature->UpdateCurrentWaypointInfo(wpId, wpPathId);
 
+            // The last node of a non-repeating path ends the walk: count the creature as stopped for its hooks
+            if (!_repeating && i_currentNode == i_path->Nodes.size() - 1)
+                creature->ClearUnitState(UNIT_STATE_ROAMING_MOVE);
+
             if (passedWp.EventId && urand(0, 99) < passedWp.EventChance)
             {
                 creature->ClearUnitState(UNIT_STATE_ROAMING_MOVE);
@@ -444,6 +465,7 @@ bool WaypointMovementGenerator<Creature>::DoUpdate(Creature* creature, uint32 di
                 uint32 const endPathId = i_path->Id;
                 _done = true;
                 _smoothSplineLaunched = false;
+                creature->ClearUnitState(UNIT_STATE_ROAMING_MOVE);
                 creature->UpdateCurrentWaypointInfo(0, 0);
                 if (CreatureAI* AI = creature->AI())
                     AI->PathEndReached(endPathId);
@@ -550,6 +572,15 @@ void WaypointMovementGenerator<Creature>::UpdateWaypointState(Creature* creature
 
 //----------------------------------------------------//
 
+FlightPathMovementGenerator::FlightPathMovementGenerator(uint32 startNode)
+{
+    i_currentNode = startNode;
+    _endGridX = 0.0f;
+    _endGridY = 0.0f;
+    _endMapId = 0;
+    _preloadTargetNode = 0;
+}
+
 uint32 FlightPathMovementGenerator::GetPathAtMapEnd() const
 {
     if (i_currentNode >= i_path.size())
@@ -626,7 +657,8 @@ bool FlightPathMovementGenerator::LoadPath(Player* player)
         if (!addedPathNode || i_path.empty())
             return fail();
 
-        _pointsForPathSwitch.push_back({ uint32(i_path.size() - 1), int32(ceil(cost * discount)) });
+        int32 hopCost = int32(PlayerTaxi::GetDiscountedHopCost(cost, discount));
+        _pointsForPathSwitch.push_back({ uint32(i_path.size() - 1), hopCost });
     }
 
     // TODO: fixes crash, but can be handled in a better way once we will know how to reproduce it.
@@ -664,12 +696,14 @@ void FlightPathMovementGenerator::DoInitialize(Player* player)
 
 void FlightPathMovementGenerator::DoFinalize(Player* player)
 {
+    // a teleport or a logout can end the flight, too
+    bool const landed = player->IsInWorld() && player->movespline->Finalized() && !i_path.empty() &&
+        i_currentNode >= i_path.size() - 1;
+
     // remove flag to prevent send object build movement packets for flight state and crash (movement generator already not at top of stack)
     player->ClearUnitState(UNIT_STATE_IN_FLIGHT);
 
-    player->m_taxi.ClearTaxiDestinations();
-    player->Dismount();
-    player->RemoveUnitFlag(UNIT_FLAG_DISABLE_MOVE | UNIT_FLAG_TAXI_FLIGHT);
+    player->CleanupAfterTaxiFlight();
     player->UpdatePvPState(); // to account for cases such as flying into a PvP territory, as it does not flag on the way in
 
     if (player->m_taxi.empty())
@@ -684,6 +718,15 @@ void FlightPathMovementGenerator::DoFinalize(Player* player)
     }
 
     player->RemovePlayerFlag(PLAYER_FLAGS_TAXI_BENCHMARK);
+
+    if (!landed)
+        return;
+
+    if (player->pvpInfo.IsHostile)
+        player->CastSpell(player, 2479, true); // Honorless Target
+
+    // DoUpdate runs the events of the nodes before the last one
+    DoEventIfAny(player, i_path.back(), false);
 }
 
 void FlightPathMovementGenerator::DoReset(Player* player)
@@ -697,7 +740,7 @@ void FlightPathMovementGenerator::DoReset(Player* player)
         return;
     }
 
-    if (player->pvpInfo.EndTimer)
+    if (player->pvpInfo.EndTimer && !player->HasPlayerFlag(PLAYER_FLAGS_IN_PVP))
         player->UpdatePvP(false, true); // PvP flag timer immediately ends when starting taxi
 
     player->AddUnitState(UNIT_STATE_IN_FLIGHT);
@@ -755,7 +798,8 @@ bool FlightPathMovementGenerator::DoUpdate(Player* player, uint32 /*diff*/)
         } while (i_currentNode < i_path.size() - 1);
     }
 
-    return i_currentNode < (i_path.size() - 1);
+    // A flight that is resumed on its last segment starts at the last node, but still has to get there
+    return i_currentNode < (i_path.size() - 1) || !player->movespline->Finalized();
 }
 
 void FlightPathMovementGenerator::SetCurrentNodeAfterTeleport()

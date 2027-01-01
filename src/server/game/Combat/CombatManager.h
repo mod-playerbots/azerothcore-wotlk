@@ -83,6 +83,7 @@ protected:
     CombatReference(Unit* a, Unit* b, bool pvp = false) : first(a), second(b), _isPvP(pvp) { }
 
     void Refresh();
+    void RefreshFor(Unit* who);
     void Suppress(Unit* who) { (who == first ? _suppressFirst : _suppressSecond) = true; }
 
     bool _suppressFirst = false;
@@ -127,6 +128,8 @@ public:
     bool IsInEvadeMode() const { return _evadeTimer > 0 || _evadeState != EVADE_STATE_NONE; }
     bool IsEvadeRegen() const { return (_evadeTimer > 0 && _evadeTimer <= EVADE_REGEN_DELAY) || _evadeState != EVADE_STATE_NONE; }
     void StartEvadeTimer() { _evadeTimer = EVADE_TIMER_DURATION; }
+    // the timer runs out on the next update
+    void ExpireEvadeTimer() { _evadeTimer = 1; }
     void ContinueEvadeRegen() { _evadeTimer = EVADE_REGEN_DELAY; }
     void StopEvade();
 

@@ -360,11 +360,11 @@ const uint32 BG_SA_GYEntries[BG_SA_MAX_GY] =
 
 float const BG_SA_GYOrientation[BG_SA_MAX_GY] =
 {
-    6.202f,
+    6.202f, // beach GY
+    6.148f, // defender last GY
     1.926f, // right capturable GY
     3.917f, // left capturable GY
     3.104f, // center, capturable
-    6.148f, // defender last GY
 };
 
 enum BG_SA_BroadcastTexts
@@ -557,6 +557,8 @@ private:
     void DemolisherStartState(bool start);
     /// Checks if a player can interact with the given object
     bool CanInteractWithObject(uint32 objectId);
+    /// Checks if the attackers already captured the graveyard of the given banner
+    bool IsGraveyardFlagCaptured(uint32 objectId) const;
     /// Updates interaction flags of specific objects
     void UpdateObjectInteractionFlags(uint32 objectId);
     void UpdateObjectInteractionFlags();
@@ -570,15 +572,16 @@ private:
     /// Update timer worldstate
     void SendTime();
     /**
-     * \brief Called when a graveyard is capture
-     * -Update spiritguide
-     * -Update gameobject (flag)
-     * -Update Worldstate
-     * -Send warning for announce this
+     * \brief Called when a graveyard is captured
+     * -Sets the new owner of the graveyard, and of West and East too when it is South
+     * -Then calls ApplyGraveyardCapture for each of them
      * \param i : id of graveyard
-     * \param Source : Player who capture gy
+     * \param Source : Player who captured it
      */
     void CaptureGraveyard(BG_SA_Graveyards i, Player* Source);
+    /// Moves the ghosts queued at a graveyard whose owner CaptureGraveyard already changed, then respawns its
+    /// flag, spirit guide and NPCs and announces the capture
+    void ApplyGraveyardCapture(BG_SA_Graveyards i, Player* Source);
     /// Switch on/off timer worldstate
     void ToggleTimer();
 
